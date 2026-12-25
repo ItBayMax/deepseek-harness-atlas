@@ -78,7 +78,8 @@ const insStat = db.prepare('INSERT INTO stat VALUES(?,?)');
 const stats = {
   modules: MODULES.length,
   endpoints: endpoints.length,
-  files_total: MODULES.reduce((s, m) => s + fileCount(m), 0),
+  // 一份清单可以挂在多个模块上（如 mcp），合计只算一次。
+  files_total: [...new Set(Object.values(FILE_MAP || {}).flat())].reduce((s, n) => s + invLen(n), 0),
   ...(readJson(path.join(CONFIG.publicDir, 'extra-stats.json'), {})),
 };
 for (const [k, v] of Object.entries(stats)) insStat.run(k, String(v));

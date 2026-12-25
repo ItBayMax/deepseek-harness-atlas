@@ -10,6 +10,20 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+// packages/experimental 里单列成组的子系统：清单名 → 目录名。
+// 单列分组和 experimental-rest 的补集都从这一张表推导，不再各写一份——
+// 两份手写名单对不上导致的重复计数，在前三轮同步里每轮都发生过一次。
+// 目录不存在会直接报错，上游搬家或删包时不会悄悄少算。
+const EXPERIMENTAL_GROUPS = {
+  'experimental-webworker': ['webworker-runtime', 'webworker-packer'],
+  'experimental-inspector': ['inspector', 'inspector-profile', 'client-ui-slot-inspector'],
+  'experimental-webhook': ['webhook', 'webhook-github'],
+  'experimental-exec-host': ['exec-host', 'exec-host-local', 'exec-host-policy', 'exec-host-ssh',
+    'exec-host-ssh-config', 'client-ui-exec-host'],
+  'experimental-im': ['im', 'im-bundle', 'im-connector', 'im-connector-lark', 'im-connector-qq',
+    'im-telegram-store', 'im-session-commands', 'client-ui-im-connector'],
+};
+
 // ---------------- CONFIG (dsh project) ----------------
 const CONFIG = {
   // Absolute repo root: the deepseek-harness checkout.
@@ -37,19 +51,12 @@ const CONFIG = {
     { name: 'terminal', dir: 'packages/terminal' },
     { name: 'sandbox', dir: 'packages/sandbox' },
     { name: 'native', dir: 'native' },
-    // experimental/ 按子系统拆分：三个模块各有自己的解读文档与源码片段。
-    { name: 'experimental-agent-team', dirs: ['packages/experimental/agent-team', 'packages/experimental/tool-agent-team',
-      'packages/experimental/agent-team-profile', 'packages/experimental/agent-team-web-profile',
-      'packages/experimental/client-ui-agent-team'] },
-    { name: 'experimental-webworker', dirs: ['packages/experimental/webworker-runtime', 'packages/experimental/webworker-packer'] },
-    { name: 'experimental-inspector', dir: 'packages/experimental/inspector' },
-    // 0.2.1 新增实验层：agent-team / webworker / inspector 已各自单列，
-    // 其余 experimental 包此前完全没有进清单（47 个里只覆盖了 3 组）。
+    // experimental/ 按子系统拆分（见上方 EXPERIMENTAL_GROUPS），其余的包归 experimental-rest。
+    ...Object.keys(EXPERIMENTAL_GROUPS).map((name) => ({ name, dirs: () => experimentalGroup(name) })),
     { name: 'experimental-rest', dirs: () => experimentalRest() },
     { name: 'lsp', dir: 'packages/lsp' },
     { name: 'skill', dir: 'packages/skill' },
     { name: 'subagent', dir: 'packages/subagent' },
-    { name: 'workflow', dir: 'packages/workflow' },
     { name: 'jobs', dir: 'packages/jobs' },
     { name: 'goal', dir: 'packages/goal' },
     { name: 'plan', dir: 'packages/plan' },
@@ -78,6 +85,8 @@ const CONFIG = {
     { name: 'connector', dir: 'packages/connector' },
     { name: 'team', dir: 'packages/team' },
     { name: 'account', dir: 'packages/account' },
+    // 0.4.0 新增的顶层包组
+    { name: 'shared-texture', dir: 'packages/shared-texture' },
     { name: 'python', dir: 'python' },
     { name: 'extensions', dir: 'packages/extensions' },
     { name: 'util', dir: 'packages/util' },
@@ -107,22 +116,21 @@ function clientSplit() {
   return { kernel, ui };
 }
 
-/**
- * experimental/ 下未被 agent-team / webworker / inspector 三组覆盖的其余包。
- * 单列的那三组是手工枚举的，这里按目录实际内容取补集，避免重复计数，
- * 也避免上游再加实验包时清单悄悄落后。
- */
+/** 一个单列实验分组的目录列表；名单里有不存在的目录就报错。 */
+function experimentalGroup(name) {
+  return EXPERIMENTAL_GROUPS[name].map((pkg) => {
+    const dir = `packages/experimental/${pkg}`
+    if (!fs.existsSync(path.join(CONFIG.repoRoot, dir))) throw new Error(`${name}: ${dir} 不存在，请更新 EXPERIMENTAL_GROUPS`)
+    return dir
+  })
+}
+
+/** experimental/ 下没有被单列分组覆盖的其余包，按目录实际内容取补集。 */
 function experimentalRest() {
   const base = 'packages/experimental'
   const abs = path.join(CONFIG.repoRoot, base)
   if (!fs.existsSync(abs)) return []
-  const covered = new Set([
-    // 与上面三个单列组的 dirs 逐字对应；写错一个名字就会重复计数。
-    'agent-team', 'tool-agent-team', 'agent-team-profile',
-    'agent-team-web-profile', 'client-ui-agent-team',
-    'webworker-runtime', 'webworker-packer',
-    'inspector',
-  ])
+  const covered = new Set(Object.values(EXPERIMENTAL_GROUPS).flat())
   return fs.readdirSync(abs, { withFileTypes: true })
     .filter(entry => entry.isDirectory() && !covered.has(entry.name))
     .map(entry => `${base}/${entry.name}`)

@@ -6,6 +6,7 @@
   "description": "Interactive learning map for an analyzed codebase (architecture, lineage, docs, code browser).",
   "scripts": {
     "data": "node scripts/data.mjs",
+    "check:data": "node scripts/check-data.mjs",
     "predev": "npm run data",
     "dev": "vite",
     "prebuild": "npm run data",
