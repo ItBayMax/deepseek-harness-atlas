@@ -1,5 +1,11 @@
 # Agent Teams 多代理协作 —— 持久花名册、信箱与任务板
 
+> ⚠️ **先看这条（2026-12-25 复核）**：本篇写于 rc.8，后来的重构把三件套里的两件退役了。
+> 现在的 `packages/team/agent-team` 只剩**共享任务板**；花名册和点对点信箱不再使用，成员改用标准的 subagent 工具互相发现和联系。
+> `team/member`、`team/message/*` 事件只为读旧日志而保留，源码注释标着 *Historical*（`packages/team/agent-team/src/types.ts:177-190`）。
+> 包也从 `packages/experimental/` 搬到了 `packages/team/`，并进了默认组合。
+> 下面讲花名册和信箱的部分请当作设计案例来读，它的"先写日志再行动""两段式投递"仍然值得学。
+
 > 🆕 本篇是 rc.8 增量（rc.5 → rc.8）新增内容。对应源码：`packages/experimental/agent-team` + `packages/experimental/tool-agent-team`；官方文档 `docs/subsystems/agent-team.md`；决策档案 `.agents/notes/implemented/feature/2026-08-05-agent-teams.zh.md`。
 
 ## 一句话总结

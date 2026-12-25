@@ -165,3 +165,48 @@
 - `npm run build` 通过
 - 安全：真实 `ops` 目录 **0 命中**、敏感串 **0 命中**
   （注意 `find -ipath '*ops*'` 会误匹配 `reasoning-body-pr**ops**`，要查目录而非子串）
+
+## 2026-12-25 · 基线 0.2.3-alpha.2 → 0.4.0-alpha.1（`4b399c3` → `e018ed8`，3673 个 commit）
+
+**口径提醒**：`e018ed8` 是主线提交，比发布提交 `207635e` 晚 273 个 commit，版本号没变。
+上游 `docs/upgrade-guide/v0.4.0-alpha.1/` 下的 11 篇描述的都是**发布之后**的变化（目录名是"从哪个版本往上升"）。
+
+**数据规模**
+
+| 项 | 上轮 | 本轮 |
+|---|---|---|
+| dsh 功能包 | 397 | **441**（新增 60、删除 16） |
+| workspace 全成员 | 421 | **475** |
+| `packages/experimental/` | 59 | **80** |
+| atlas 模块 | 44 | **48**（新增 session-data / exec-host / im / shared-texture；workflow 改为 jobs） |
+| 清单文件合计 | 15895 | **18489**，68 份清单 |
+| 数据流 / 模式 / 源码片段 | 8 / 26 / 39 | **10 / 31 / 48** |
+| 解读文档 | 21 篇（00–20） | **23 篇**（新增 21、22） |
+
+计数方法：功能包与全成员按 `pnpm-workspace.yaml` 的 glob 逐条数，同一脚本数旧提交得 397 / 421，与上轮记录一致。
+
+**推翻的旧结论 14 条**（全表在 docs/00 文末），最要紧的四条：
+1. Cordis 内核第一次有实质改动，"字节级未变"到此为止。
+2. workflow 子系统整体删除。
+3. 桌面操作（CUA）毕业并默认开启；语音输入默认走云端。
+4. 会话数据独立成 `ctx.sessionData`，`sessions.fork()` 等入口删除。
+
+**经核验仍然成立**：`SessionEventLikeEntry` 与 `AssistantStreamRecord` 所在文件 `git diff` 零输出；
+`SESSION_FORMAT_VERSION` 仍是 4；默认持久化仍是 JSONL。
+
+**站点侧修正（多数是前几轮遗留）**
+- 39 个源码片段里 11 个文件已不存在、12 个内容漂移，全部换成从当前源码按行号直接截取的。
+- `EXPERIMENTAL_GROUPS` 一张表同时推导单列分组和补集，手写 `covered` 集合（连续三轮出错）删除；名单里目录不存在会直接报错。
+- `agent-team` 指向已搬走的目录、`account` 没用自己的清单、`webhook` 与 `experimental-layer` 共用清单、`code-lsp` 的文档路径不存在，均已改正。
+- `files_total` 改为对清单去重后求和，与生成器合计一致。
+- 新增 `npm run check:data`：重叠 / 孤儿 / 悬空三项检查固化成脚本，解析到 0 条按失败处理。首次运行报出 11 个问题，确认它能失败。
+
+**方法论修正（下轮必须改）**
+1. **不能只看 `.agents/notes/implemented`。** 上游会很快把 Note 移进 `archived/`，`implemented` 从 413 篇降到 108 篇。按文件名比对全目录，本轮实际新增 95 篇，只看 `implemented` 只能圈到 26 篇。
+2. **升级指南会过时。** `declarative-agent-config` 写"会校验失败"，源码从 0.3.0-rc.3 起已改成忽略并告警。照指南写进文档后被源码推翻，已改正。
+3. **核验 `engines` 范围要用上游的 semver 主版本（7）。** semver 6 展开 `^` 时上界不带 `-0`，会误判 `0.3.0-alpha.1` 满足 `^0.2.0-rc.2`。
+
+**验证**
+- `npm run build` 通过；`npm run check:data` 通过。
+- 无头 Chrome 走调试协议验证：首页 reload 后渲染、徽章、knowledge.json 计数、8 个页面、48 个模块详情页（片段数与关联文档）、中文路径文档可取，console 无错误（浏览器自动请求的 favicon.ico 404 除外）。
+- 存在性检查带了对照：dev server 对不存在的路径也返回 200 + index.html，因此按正文内容判断，不看状态码。

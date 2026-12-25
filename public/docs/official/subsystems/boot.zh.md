@@ -16,7 +16,7 @@
 
 `BundleDetail` 是 profile 中组合包的详细介绍：`{ status: 'found' }` 携带其 `origin`（`locale` 或 `readme`）、在包内的 `path` 和 `markdown`；否则为 `{ status: 'none' }`。[`readBundleDetail`](../../packages/boot/plugin-manager/README.zh.md#bundle-detail-documents) 说明读取顺序和图片路由。`NpmFileSource` 指定一个公共 npm 文件 CDN：`jsdelivr`、`unpkg` 或 `npmmirror`；一次读取的 `npmFileSources` 列出先请求的 CDN。
 
-`PluginRegistries` 携带配置的第一个注册表（`null` 即 pnpm 自身配置指定的那个）、随后依次询问的备选注册表，以及 `resolved`——pnpm 自身配置指向的 URL，未读到时为 `null`。`InspectOptions.registry` 指定一次查询首先询问的注册表。
+`PluginRegistries` 携带配置的第一个注册表（`null` 即 pnpm 自身配置指定的那个）、随后依次询问的备选注册表，以及 `resolved`——pnpm 自身配置指向的 URL，未读到时为 `null`。`InspectOptions.registry` 指定一次查询首先询问的注册表。`ListBundlesOptions.names` 把一次组合包列表限定在这些包名上。
 
 `ChangeResult.changed` 报告磁盘修改，独立于 `application`：`applied`、`restart-required`、`overridden` 或 `failed`。可选的 `error` 包含可本地化的错误码和外部诊断。`packageResult` 记录运行的退出状态、有界输出、截断标志及完整诊断日志路径；当管理器终止了一个停止打印的运行，或 GitHub 连接检查到达期限，还记录 `timedOut`；被终止的运行记录强制填入的状态 1，因为它的进程没有返回任何状态。被终止的运行不论信号留下什么退出状态都归类为 `timeout`，因此安装与删除都报告失败而非成功，也不会再询问下一个注册表。`pendingBuilds` 列出整个 profile 尚未决定的包；`approvedBuilds` 记录本次操作授予权限的包名；`registries` 按顺序列出一次安装问过的注册表；`bundle` 与 `version` 给出完成的安装新增的包及其清单版本；`failedAt` 说明最后一次失败的运行连不上的是所问的注册表，还是 git 或 tarball spec 自身拉取的主机。
 
@@ -134,8 +134,10 @@ Holds what CLI app plugins register: for each plugin, the CLI path the model rea
 /**
  * Register the calling plugin's CLI and account: add the CLI's absolute path to required runtime context, run the
  * plugin's account operations one at a time, and show the account on the Plugins page while `connectorAccounts` is
- * loaded. The registration belongs to the calling plugin: unloading that plugin withdraws it, after the active
- * operation and the CLI processes it started have stopped.
+ * loaded. With a `prepare` step, the path stays out of runtime context while the step reports that something is
+ * missing, and each check first runs the step; a check that starts with nothing missing replaces an account the
+ * step left `unprepared` with the registration's first account. The registration belongs to the calling plugin:
+ * unloading that plugin withdraws it, after the active operation and the CLI processes it started have stopped.
  * @param registration - the plugin's CLI, account operations, and Plugins page text.
  * @returns the handle for the plugin's own reads and updates of the account.
  * @throws when the runtime-context name `<name>:cli` is already registered.
@@ -149,7 +151,7 @@ Source: [`packages/connector/cli-account/src/index.ts`](../../packages/connector
 
 ### `ctx.configEditor` — `ConfigEditor`
 
-Persist complete raw configs and apply them through the normal Loader path.
+Persist complete raw configs and profile rows, and apply them through the normal Loader path.
 
 ```ts cordis-catalog
 /** Addressable profile rows; nested Includes have independent configuration ownership.
@@ -157,10 +159,11 @@ Persist complete raw configs and apply them through the normal Loader path.
  */
 entries(): Entry[]
 
-/** Read inherited and explicit profile values for the active entries.
- * @returns Detached layer values alongside their Loader entries.
+/** Read inherited and explicit values of each entry's written layer.
+ * @returns Detached layer values alongside their Loader entries. `inserted` marks a row that an `insert` item of
+ * the profile patch lists directly; `remove()` accepts only such a row.
  */
-configuration(): Array<{ entry: Entry; inherited: Record<string, unknown>; override: Record<string, unknown> }>
+configuration(): Array<{ entry: Entry; inherited: Record<string, unknown>; override: Record<string, unknown>; inserted: boolean }>
 
 /** Validate, persist, and reconcile a plugin's next config; ordinary fields keep normal lifecycle rules.
  * @param entry Current Loader entry, also used to detect replacement during the write.
@@ -168,6 +171,38 @@ configuration(): Array<{ entry: Entry; inherited: Record<string, unknown>; overr
  * @returns Fulfillment after Loader reconciliation completes.
  */
 async edit( entry: Entry, change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>, ): Promise<void>
+
+/** Persist and reconcile a row's next config whether or not its plugin runs. An active plugin validates the config
+ * as {@link edit} requires. A row that is switched off or failed stores the config as given, and its plugin
+ * validates it when the row next starts. A row that is switched on must be active after the reconciliation, so a
+ * row that fails again, or that waits for a service, rejects the write.
+ * @param entry Current Loader entry, also used to detect replacement during the write.
+ * @param change Derive a raw config from the current entry and its inherited layer.
+ * @returns Fulfillment after Loader reconciliation completes.
+ * @throws When the entry is gone, an active plugin rejects the config, a higher layer overrides the stored config, or
+ * a row that is switched on does not start. In the last case the file gets its prior content back, and the Loader is
+ * reconciled with the prior patches.
+ */
+async editRow( entry: Entry, change: (current: Record<string, unknown>, inherited: Record<string, unknown>) => Record<string, unknown>, ): Promise<void>
+
+/** Add a row at the end of the profile patch, where no existing profile patch item applies to it, and start it.
+ * @param row Row id, module name of the row's plugin, and the row's complete raw config.
+ * @returns Fulfillment after Loader reconciliation completes with the row active, or switched off by a higher layer.
+ * @throws When a row of the composed profile uses the id, a higher layer overrides the stored config, or the row does
+ * not start. In the last case the file gets its prior content back, and the Loader is reconciled with the prior
+ * patches.
+ */
+async insert(row: { id: string; name: string; config: Record<string, unknown> }): Promise<void>
+
+/** Remove a row that an `insert` item of the profile patch lists directly, together with the profile patch's
+ * override items for that row.
+ * @param entry Current Loader entry of the row.
+ * @returns Fulfillment after Loader reconciliation completes.
+ * @throws When the entry is gone, or no `insert` item of the profile patch lists the row: a bundle or a higher
+ * layer adds it. After a rejected reconciliation the file gets its prior content back, and the Loader is reconciled
+ * with the prior patches.
+ */
+async remove(entry: Entry): Promise<void>
 ```
 
 Source: [`packages/boot/config-editor/src/index.ts`](../../packages/boot/config-editor/src/index.ts)
@@ -215,6 +250,98 @@ register<View extends AnyConnectorAccountView>(registration: ConnectorAccountReg
 ```
 
 Source: [`packages/client/ui-connector-account/src/index.ts`](../../packages/client/ui-connector-account/src/index.ts)
+
+<a id="ctxconnectors--connectors"></a>
+
+### `ctx.connectors` — `Connectors`
+
+Streams and changes the MCP server rows of the profile's composition for the Connectors tab, imports servers from other tools' configuration files as new rows, and shows the account of each OAuth server row that is on.
+
+```ts cordis-catalog
+/**
+ * Stream the MCP server rows: the rows of the profile's composition that load the MCP manager's server row plugin,
+ * including rows that are switched off and rows that did not start. A list follows every successful reload of the
+ * composition, every change the plugin manager reports, and every change made through this service.
+ * @param signal - ends the stream.
+ * @returns each list with the revision a change names, or that the profile has no configuration editor, plugin
+ *   manager, credentials, or MCP manager to keep custom servers with.
+ */
+@Remote({ mode: 'stream' }) async* watchServers(signal: AbortSignal): AsyncIterable<CustomServersList>
+
+/**
+ * Save one server from the form. A new server becomes the row `mcp-server-<name>` of the profile patch, switched on;
+ * an edit replaces the config of the row `id` names. The save writes the row, stores the secret values entered in
+ * the form, then deletes the secrets the row stopped using; an edit that drops OAuth removes the grant first. The
+ * first refused step stops the save, so a refused write stores nothing. A row that is switched on must run after the
+ * write: when it does not start, the configuration editor restores the profile patch and the save is refused with
+ * the row's failure, while a row that is switched off is only written. The manager starts a written row at once and
+ * connects it again when a secret it references is stored after that. A save is refused when a reference under the
+ * server's own prefix is used by another row, and it never deletes a reference another row still uses, whether that
+ * row is on or off.
+ * @param draft - the form's values, including newly entered secret values.
+ * @param revision - the revision of the list the save was made on.
+ * @param id - the row to edit; omitted for a new server.
+ * @throws RemoteError `connectors/conflict` when the server rows changed after that revision, or
+ *   `connectors/refused` for a draft the form would not save, a config the row plugin's schema rejects, or the first
+ *   refused step.
+ */
+@Remote saveServer(draft: ServerDraft, revision: string, id?: string): Promise<void>
+
+/**
+ * Remove one server row the profile patch adds: remove an OAuth server's grant, delete the row with its overrides,
+ * then delete the secrets it owned that no other row uses. The first refused step stops the removal. A row the form
+ * cannot read is removed without its grant and secrets.
+ * @param id - the row.
+ * @param revision - the revision of the list the removal was made on.
+ * @throws RemoteError `connectors/conflict` when the server rows changed after that revision, or
+ *   `connectors/refused` for a row the profile patch does not add, or the first refused step.
+ */
+@Remote removeServer(id: string, revision: string): Promise<void>
+
+/**
+ * Switch one server row on or off through the plugin manager, which writes the switch to the profile patch and
+ * reloads the composition. A row that does not start after it is switched on stays switched on and is listed as
+ * failed.
+ * @param id - the row.
+ * @param enabled - whether the row runs.
+ * @param revision - the revision of the list the switch was made on.
+ * @throws RemoteError `connectors/conflict` when the server rows changed after that revision, or
+ *   `connectors/refused` when the switch did not take effect: the row did not start, another patch decides the
+ *   switch, or the composition applies it only after a restart.
+ */
+@Remote setServerEnabled(id: string, enabled: boolean, revision: string): Promise<void>
+
+/**
+ * List the MCP servers that five user-level files hold, with whether an import can write each: the Codex
+ * `config.toml`; the Claude Code `.claude.json`, in its user scope and in each project's local scope; the Kimi Code
+ * `mcp.json`; the ZCode `config.json`; and the Antigravity `mcp_config.json`. `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, and
+ * `KIMI_CODE_HOME`, as the process inherited them, locate the first three files as their tools do; the ZCode and
+ * Antigravity files lie under the home directory, which `HOME` or else `USERPROFILE` names. A server is counted and
+ * not listed when a server row the form can edit already holds it: the row has the server's name, or one that
+ * differs only in case, `-`, or `_`, and the URL, or the command, arguments, and working directory, that an import
+ * would write. The scan writes nothing and connects to no server.
+ * @returns the Codex file, then the Claude Code, Kimi Code, ZCode, and Antigravity files, each absent, unreadable, or
+ *   read with the servers it holds that no server row holds already, and the number of the others.
+ * @throws RemoteError `connectors/refused` when the profile cannot keep custom servers, or the server rows cannot be
+ *   read.
+ */
+@Remote async scanImports(): Promise<readonly ImportSource[]>
+
+/**
+ * Import previewed servers, each as a new row that is switched on. The files are read again, and an item is written
+ * only while its digest is the one its preview gave it and no server row or manager server holds its name. Each item
+ * is written as the form saves a new server that has only a name and a URL, or a name and a command with its
+ * arguments and working directory: a remote server without headers and without authentication, and a command without
+ * environment variables. One item's refusal does not stop the others.
+ * @param picks - the items, each with the digest its preview gave it.
+ * @returns one outcome per pick, in the order of the picks.
+ * @throws RemoteError `connectors/refused` when the profile cannot keep custom servers, or the server rows cannot be
+ *   read.
+ */
+@Remote importServers(picks: readonly ImportPick[]): Promise<readonly ImportResult[]>
+```
+
+Source: [`packages/experimental/client-ui-connectors/src/index.ts`](../../packages/experimental/client-ui-connectors/src/index.ts)
 
 <a id="ctxheadlessstartup--headlessstartupvalues"></a>
 
@@ -313,12 +440,13 @@ Manage profile files and apply their declared reload lifecycle.
 
 /** Read installed, installation-provided, and offline Official catalog bundles, plus selected non-bundle names.
  * A dependency without a bundle patch is listed, as a `not-bundle` problem, only while it is selected.
+ * @param options - `names` limits the listing to those packages; absent, every bundle.
  * @returns Package versions, manifest descriptions, the installable spec of profile dependencies, rows, optional
  * display metadata, activation selections, whether the installation offers the bundle, and removal availability.
  * @throws {PluginManagerError} `PLUGIN_MANAGER_PROFILE_READ_FAILED` to in-process callers when a profile or
  *   installation manifest cannot be read; Remote callers receive `gateway/internal`.
  */
-@Remote listBundles(): Promise<BundleInfo[]>
+@Remote listBundles(options?: ListBundlesOptions): Promise<BundleInfo[]>
 
 /** Read the registries this manager asks: the configured first one, its fallbacks in order, and what pnpm's own configuration names.
  * @returns The registries in pnpm's comparison form; null is the one pnpm's own configuration names, `resolved` as pnpm reads it now.
@@ -357,8 +485,8 @@ Manage profile files and apply their declared reload lifecycle.
  * @param name Installed profile dependency name.
  * @param version Exact version newer than the installed one.
  * @param options The registry asked first, as for `listVersions`; the Git spec of `version`, required for and accepted
- * only by a bundle `listBundles` lists with `update: 'git'`; and the request id naming the progress and the target
- * installation's logs and cancellation.
+ * only by a bundle `listBundles` lists with `update: 'git'`; the request id naming the progress and the target
+ * installation's logs and cancellation; and the pending build scripts to allow, saved before anything is removed.
  * @returns The versions, the last step that ran with its result, and the reinstallation when one ran.
  */
 @Remote async updateBundle(name: string, version: string, options?: UpdateBundleOptions): Promise<PluginUpdateResult>
@@ -490,14 +618,16 @@ Source: [`packages/boot/plugin-market/src/index.ts`](../../packages/boot/plugin-
 
 ### `ctx.pluginRecommendations` — `PluginRecommendations`
 
-Catalog lookups for card text and the enabling behind the `enable_official_plugin` card.
+Catalog lookups for card text and the enabling and connector installation behind the `enable_official_plugin` card.
 
 ```ts cordis-catalog
 /**
  * Read the current catalog text for a logged card.
  * @param agent - Exact live root resolved by the Gateway from the Session id.
  * @param cardId - The card's id, never a package supplied by the browser.
- * @returns the plugin's title, description and selection, or a refusal when the card names no available official plugin.
+ * @returns the plugin's title, description and selection, `connector` for an installed official connector,
+ * `installable` with the connector catalog's title and description, in every shipped language, of an official
+ * connector the profile does not hold, or a refusal when the card names no available official plugin.
  */
 @Remote async describe(agent: Agent, cardId: ActionCardId): Promise<RecommendationDetails>
 ```
@@ -531,6 +661,31 @@ Source: [`packages/client/ui-plugin-manager/src/index.ts`](../../packages/client
 Current profile facts; scheduling and mutation belong to their callers.
 
 Source: [`packages/boot/app-boot/src/profile-context.ts`](../../packages/boot/app-boot/src/profile-context.ts)
+
+<a id="ctxremoteconfig--remoteconfig"></a>
+
+### `ctx.remoteConfig` — `RemoteConfig`
+
+Background retrieval backed by a versioned storage domain.
+
+```ts cordis-catalog
+/**
+ * Read without I/O. Later reads may return different values; existing snapshots remain immutable.
+ * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
+ * @returns Current immutable snapshot. For cached settings, the fetch time comes from the saved record.
+ */
+get(): RemoteConfigSnapshot
+
+/**
+ * Deliver the current snapshot immediately, then the first usable configuration and changes to known feature values.
+ * @param listener Receives an immutable snapshot. Delivery does not wait for asynchronous callbacks.
+ * @returns A disposer that stops delivery for this subscription.
+ * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
+ */
+subscribe(listener: (snapshot: RemoteConfigSnapshot) => void | Promise<void>): () => void
+```
+
+Source: [`packages/boot/remote-config/src/index.ts`](../../packages/boot/remote-config/src/index.ts)
 
 <a id="app-boot-events"></a>
 

@@ -1,6 +1,6 @@
 # Webhook 与自动化入口 —— 外部事件如何变成一个 Agent 会话
 
-> 🆕 本篇是 0.1.2 增量新增内容。对应源码：`packages/webhook/webhook`（`ctx.webhookRuntime`）+ `packages/webhook/webhook-github`；官方文档 `docs/subsystems/webhook.md`、用户指南 `docs/user/guide/github-review.md`；示例组合 `apps/cli/config/examples/github-review/`。
+> 🆕 本篇是 0.1.2 增量新增内容。对应源码：`packages/experimental/webhook`（`ctx.webhookRuntime`）+ `packages/experimental/webhook-github`；官方文档 `docs/subsystems/webhook.md`、用户指南 `docs/user/guide/github-review.md`；示例组合原在 `apps/cli/config/examples/github-review/`，随包一起移入实验层后已从仓库删除，现在的配置写法以官方用户指南为准，下文引用的示例 YAML 是当时的内容。
 
 ## 一句话总结
 
@@ -26,7 +26,7 @@ GitHub → POST /github（独立端口 3081，独立 webServer 实例）
   ⑦ 立刻返回 202
 ```
 
-**验签在解析之前**是这条链上最重要的顺序（`packages/webhook/webhook-github/src/handler.ts:91`）：
+**验签在解析之前**是这条链上最重要的顺序（`packages/experimental/webhook-github/src/handler.ts:91`）：
 
 ```ts
 const body = await readBoundedUtf8Body(request, config.maxBodyBytes)
@@ -48,7 +48,7 @@ const payload = parsePayload(body)   // ← 只有验签通过才解析
 然后 `dispatch()` 冻结投递、给每条 kind 匹配的规则起一个**独立的浮动 promise**（`src/index.ts:126`）。规则 `run()` 返回非 `null` 时才真正建会话：
 
 ```ts
-// packages/webhook/webhook/src/session.ts:133（节选）
+// packages/experimental/webhook/src/session.ts:133（节选）
 const workspace = await ctx.workspaceRegistry.create(resolved.workspacePath)
 const sessionId = brandString<SessionId>(`webhook-${randomUUID()}`)
 const handle = await ctx.agents.create({
@@ -78,7 +78,7 @@ handle.agent.followup(createUserMessage({ /* source: { kind: 'webhook', … } */
 
 草稿 PR 切到 *ready for review* → 验签投递 → 规则匹配（`source === 'primary-github'` && `pull_request` && `action === 'ready_for_review'` && 仓库全名匹配）→ 在该仓库 Workspace 下建一个标题为 `Review <owner>/<repo>#<number>` 的根会话，种入只读评审 prompt（带**精确 head SHA** 和选定的 PR 字段）。
 
-⚠️ **重要澄清：结果去的是 DSH 会话，不是 PR 评论。** 整个 `packages/webhook/**` 与示例里**零出站 GitHub API 代码**。示例 prompt 明确禁止：
+⚠️ **重要澄清：结果去的是 DSH 会话，不是 PR 评论。** 整个 `packages/experimental/webhook*/**` 与示例里**零出站 GitHub API 代码**。示例 prompt 明确禁止：
 
 > `'Report actionable correctness, security, and test findings in this Session.'`
 > `'Do not modify files, branches, the pull request, or GitHub state.'`
@@ -145,7 +145,8 @@ webhook 用的是**同一个 `node:http` 载体**（`dsh-host-webserver` 就是 
 
 这个接缝把"外部事件 → Agent 会话"的门槛降到写一个 `.mjs` 文件：
 1. **内部 CI 失败自动开会话**：流水线 webhook → 规则匹配失败作业 → 建会话种入日志与仓库路径
-2. **飞书/钉钉审批联动**：外部审批系统事件 → 规则调内部策略服务 → 建带受限预设的会话
+2. **飞书/钉钉审批联动**：外部审批系统事件 → 规则调内部策略服务 → 建带受限预设的会话。
+   如果目的是"在飞书里直接跟 agent 对话"，0.4.0 起该用 [22 篇](22-IM接入.md) 的 IM 接入，它自带去重和回复通道
 3. **定时报告的外部触发**：外部调度器打 webhook，比在 dsh 内部造调度器更符合"接缝归属"原则
 
 注意每条都要自己解决幂等（去重）与完成通知——这正是官方留给部署的部分。

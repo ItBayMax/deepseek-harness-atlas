@@ -4,11 +4,11 @@
 
 Web 插件表：[dsh-client-modules](../../packages/client/modules) 中 client 模块系统的 Node 半，以 `ctx.clientModules`（`ClientModuleRegistry`）形式提供。它扫描宿主 Loader 的 entry，找出声明了 `dsh.client` 的包，组合出 `window.__DSH_BOOT__` entry 图，在 `/plugins` 下提供带版本的单资源或多资源 combo 脚本，并以启动协议行回应每次 index 注入收集——这是同一个服务的四个面。它是 Web GUI 栈的一项可选能力，不属于 agent loop（智能体循环）主干，并且是 [dsh-host-webserver](../../packages/host/webserver) 的消费方：[web-server.md](web-server.zh.md) 所述的载体提供本服务注册的前缀路由与其回应的 `webserver/index-inject` 事件。同一个包的浏览器半（`ctx.modules`，即拉取并物化这些 bundle 的 lazy CJS 模块表）属于内核机件，记录在[包 README](../../packages/client/modules/README.zh.md)中，不在本页。
 
-源码：[`packages/client/modules/src/client/manifest.ts`](../../packages/client/modules/src/client/manifest.ts)
+源码：[`packages/client/modules/src/protocol.ts`](../../packages/client/modules/src/protocol.ts)
 
 ## wire
 
-图是 Node 半与浏览器半之间协议层的唯一真源。宿主从扫描到的包组合出 `WebBootEntry` 行与 `WebBootBatch` 描述，随后在 Vite entry 之前向结构化 index 注入表贡献 registration facade、application preload、bootstrap 脚本与图全局量。`global` 行渲染为 `globalThis["__DSH_BOOT__"]`，其中 `<` 已转义，插件可控的字符串因此无法逃出 script 元素。没有有效 manifest 的页面无法启动：浏览器解析器会拒绝畸形 row 或批次、未知成员，以及未恰好归属一个初始 combo 描述的 entry。
+图是 Node 半与浏览器半之间协议层的唯一真源。宿主从扫描到的包组合出 `WebBootEntry` 行与 `WebBootBatch` 描述，随后在 Vite entry 之前向结构化 index 注入表贡献 registration facade、application preload、bootstrap 脚本与图全局量。`global` 行渲染为 `globalThis["__DSH_BOOT__"]`，其中 `<` 已转义，插件可控的字符串因此无法逃出 script 元素。没有有效 manifest 的页面无法启动：浏览器解析器会拒绝畸形 row 或批次、未知成员，以及 combo 归属与 isolation 矛盾的 entry——`isolation: style` 或未开启隔离的 entry 必须恰好归属一个初始 combo 描述，`script` 或 `scriptandstyle` 的 entry 则不能归属任何描述。
 
 ```ts type-equiv
 /**
@@ -37,6 +37,8 @@ interface WebBootEntry {
   external?: string[]
   /** Browser-synced values of the plugin's top-level volatile Config fields, secrets removed; omitted when it has none. */
   config?: SyncedConfigValues
+  /** Unstable isolation switch copied from the row's Loader entry; omitted when the package is not isolated. */
+  isolation?: ClientIsolation
 }
 ```
 
@@ -82,7 +84,10 @@ interface WebBootGraph {
    * unrelated and remains owned by fiber service waiting.
    */
   entries: WebBootEntry[]
-  /** Initial combo descriptors; every entry belongs to exactly one descriptor. */
+  /**
+   * Initial combo descriptors. Every entry whose isolation excludes `script` belongs to exactly one
+   * descriptor; a script-isolated entry belongs to none and loads from its own {@link WebBootEntry.url}.
+   */
   batches: WebBootBatch[]
 }
 ```

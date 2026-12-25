@@ -1,7 +1,7 @@
 # Agent 循环与会话日志 —— dsh 的"心脏"
 
 > 本文是 Claude 基于源码阅读的独立解读，非官方文档。对应源码：
-> `packages/core/agent-loop/src/agent.ts`（驱动器）、`packages/core/agent/src/inbox.ts`（收件箱）、`packages/core/session/src/types.ts`（事件词汇表）。
+> `packages/core/agent-loop/src/agent.ts`（驱动器）、`packages/core/agent-loop/src/inbox.ts`（收件箱）、`packages/core/session/src/types.ts`（事件词汇表）。
 
 ## 一句话总结
 
@@ -13,7 +13,7 @@
 |---|---|---|
 | **step（步）** | 一次模型请求 + 该响应触发的全部工具执行 | `agent.ts` 中 `private async step()` |
 | **turn（轮）** | 一次输入排空过程，包含 0 或多个 step；开于首个输入被认领前，闭于"不再欠任何东西"时 | `agent.ts` 中 `private async turn()` |
-| **round（回合）** | 外层策略迭代（如 goal round、Ralph round），归属策略而非循环本身 | `packages/goal/`、`packages/workflow/tool-ralph/` |
+| **round（回合）** | 外层策略迭代（如 goal round），归属策略而非循环本身 | `packages/goal/` |
 
 一个关键设计：**turn 可以是零 step 的**。如果 `agent/pre-step` 拒绝了消息、或首次认领被改写为空，turn 仍然开闭一次并记录 `turn/start`/`turn/end`——日志必须记下"曾经尝试过"这一事实。
 
@@ -64,9 +64,9 @@ turn/start                          ← session.append，先落日志
   │    ├─ buildRequest()                    从 session.deriveMessages() 派生历史
   │    │    └─ agent/request waterfall      插件可改写请求配置
   │    ├─ llm.stream(request)               ← llm/stream waterfall 可包裹
-  │    ├─ assistant/chunk*                  每个 token 级 chunk 落日志（回放保真）
-  │    ├─ 流失败 → agent/request-error waterfall（可返回 retry）
-  │    ├─ assistant/message                 组装后的完整消息 + usage，引用 chunk seqs
+  │    ├─ （流式 chunk 先攒着，保留逐 token 时间）
+  │    ├─ agent/request-finish waterfall    每次请求结束都触发，可返回 retry（0.4.0 前叫 request-error，只在失败时触发）
+  │    ├─ assistant/message                 完整消息 + usage + 带时间的 stream；被要求重试则落 assistant/attempt
   │    └─ executeToolCalls()                tool/call → 管线 → tool/result（见 04 篇）
   ├─ step/end
   ├─ 无欠账且 next-step 空 → agent/turn-stopping（serial，插件最后的续命机会）
@@ -83,15 +83,15 @@ turn/end { reason }                 ← finally 里必然落日志
 
 ## 会话日志：事件词汇表
 
-`SessionEventMap`（`session/src/types.ts:236`）是**声明合并可扩展**的——插件加新事件类型就是往这个 map 里 merge。核心词汇：
+`SessionEventMap`（`session/src/types.ts:283`）是**声明合并可扩展**的——插件加新事件类型就是往这个 map 里 merge。核心词汇：
 
 | 事件 | 是否上"表面" | 用途 |
 |---|---|---|
 | `turn/start` / `turn/end` | 否 | turn 边界；`turn/end` 带结构化 `TurnEndReason` |
 | `step/start` / `step/end` | 否 | step 边界 |
 | `user/message` | ✅ | 人类输入 / inject 注入 / goal 续跑，`source` 区分 |
-| `assistant/chunk` | 否 | 原始流 chunk，token 级回放保真 |
-| `assistant/message` | ✅ | 组装后的助手消息 + usage，`sourceEventSeqs` 引用 chunk；取消时带 `interrupted: true`（见下文 rc.8 增量） |
+| `assistant/attempt` | 否 | 没有进入历史的一次尝试（失败或被重试），同样带 `stream`（0.2.0 起取代 `assistant/chunk`） |
+| `assistant/message` | ✅ | 组装后的助手消息 + usage，逐 token 的 chunk 打包在 `data.stream` 里；取消时带 `interrupted: true`（见下文 rc.8 增量） |
 | `tool/call` / `tool/result` | result ✅ | 工具调用与唯一模型可见结果；`meta` 承载 UI 卡片回放数据 |
 | `todo/write` | 否 | 全量快照，last-write-wins，纯 UI 状态 |
 | `request/header` / `request/context` | 否 | 请求头快照（config/system/tools）与路由元数据 |
@@ -110,13 +110,13 @@ type SurfaceOp = 'append' | { op: 'replace'; start: number; end: number }
 ### 铁律：模型可见 ⟺ 已落日志
 
 任何到达模型请求的内容都必须能从日志重建，运行时不变量（invariant）会断言这一点。所以**给模型加新可见输入 = 加新会话事件类型**，没有旁路。这条铁律换来的能力：
-- 无损 resume/fork（`sessions.fork(source, boundary?)`）
+- 无损 resume/fork（0.4.0 起是 `session.readonlyView().fork(childId, { at })`）
 - 可重放的快照测试（keyless snapshot：录一次真 API，之后离线回放）
 - UI 与模型视角永远一致
 
 ### 版本与兼容策略
 
-`SESSION_FORMAT_VERSION = 0`（未发布期无兼容承诺）。事件级兼容用 `ignorable: true` 标记：读者遇到不认识且未标记 ignorable 的事件类型时**必须拒绝重建会话**而不是静默跳过——宁可"过度拒绝"（不便），不可"悄悄读坏"（灾难）。这是一个值得抄的防御性设计。
+`SESSION_FORMAT_VERSION = 4`（0.2.0 之前是 0，无兼容承诺；迁移链见 [12 篇](12-会话格式版本化与持久化治理.md)）。事件级兼容用 `ignorable: true` 标记：读者遇到不认识且未标记 ignorable 的事件类型时**必须拒绝重建会话**而不是静默跳过——宁可"过度拒绝"（不便），不可"悄悄读坏"（灾难）。这是一个值得抄的防御性设计。
 
 ## 📌 rc.8 增量（rc.5 → rc.8，commit 47f9438 → 141eb6f）
 
@@ -124,7 +124,7 @@ type SurfaceOp = 'append' | { op: 'replace'; start: number; end: number }
 
 rc.5 的问题：用户中途点停止，屏幕上已经渲染出的半截回答只存在于 `assistant/chunk`，没有 `assistant/message` 收口，`deriveMessages()` 会把它排除——下一句"第二点展开讲讲"时模型根本不知道自己说过什么，分支也继承这个缺口。
 
-rc.8 的修复（[官方 Note](../deepseek-harness/.agents/notes/implemented/architecture/2026-08-10-cancelled-stream-prefix-finalize.zh.md)）：`ReactLoopAgent.step()` 在消费模型流时捕捉取消，用 `BlockAssembler.interruptedBlocks()` 取出**内容非空白的 text/reasoning 块**（省略工具调用——它们从未派发），追加为带 `interrupted: true`、`surfaceOp: 'append'`、`sourceEventSeqs` = 恰好已记录 chunk 的 `assistant/message`，然后才 `step/end` → aborted `turn/end`。
+rc.8 的修复（[官方 Note](../deepseek-harness/.agents/notes/archived/architecture/2026-08-10-cancelled-stream-prefix-finalize.zh.md)）：`ReactLoopAgent.step()` 在消费模型流时捕捉取消，用 `BlockAssembler.interruptedBlocks()` 取出**内容非空白的 text/reasoning 块**（省略工具调用——它们从未派发），追加为带 `interrupted: true`、`surfaceOp: 'append'`、`sourceEventSeqs` = 恰好已记录 chunk 的 `assistant/message`，然后才 `step/end` → aborted `turn/end`。
 
 三个值得记住的细节：
 - **用户取消 ≠ 提供方失败**：终局 provider error 仍丢弃已流出前缀——error 轮次的结束不是用户决定，不对称是有意保留的。
@@ -133,7 +133,10 @@ rc.8 的修复（[官方 Note](../deepseek-harness/.agents/notes/implemented/arc
 
 ### SQLite 持久化：schema 17 物理分片打包
 
-token 级 `assistant/chunk` 让标量 SQLite 布局一行一事件，105 会话语料膨胀到 709 MB。rc.8 的 schema 17（[官方 Note](../deepseek-harness/.agents/notes/implemented/architecture/2026-08-18-sqlite-physical-chunk-row-compression.zh.md)）引入**物理打包行**：
+> 🕰️ **历史**：本节和下面"SQLite schema 17 → 20"讲的是 0.2.0 之前那个旧 SQLite 包，已删除。
+> 现在的 SQLite 后端是 0.2.3 重写的，存法完全不同，见 [12 篇](12-会话格式版本化与持久化治理.md)。留着是因为演进过程本身值得读。
+
+token 级 `assistant/chunk` 让标量 SQLite 布局一行一事件，105 会话语料膨胀到 709 MB。rc.8 的 schema 17（[官方 Note](../deepseek-harness/.agents/notes/archived/architecture/2026-08-18-sqlite-physical-chunk-row-compression.zh.md)）引入**物理打包行**：
 
 - 一个物理行打包最多 **1024 个连续 chunk 事件 / 1 MiB 原文**，存储标签 `text-chunks` / `reasoning-chunks` / `tool-call-chunks`（这是**存储词汇，不是 SessionEventMap 成员**——逻辑事件流一个字都没变）。
 - `data` ≥ 4 KiB 时用 **Zstandard level 3** 压缩（仅在压得更小时保留）；`sourceEventSeqs` 用 varint + ZigZag 差值编码。
@@ -192,12 +195,12 @@ if (KNOWN_SESSION_EVENT_TYPES.has(event.type) || event.ignorable === true) conti
 rc.8 时宿主 reader 可以容忍 `sessionProjections` 注册表或某个键缺失并用默认值兜底——于是"宿主行为依赖投影状态"的插件可能在状态静默缺席的情况下激活。0.1.2 把它变成**强制**：宿主 reader 要么在插件 `inject` 里声明 `sessionProjections`，要么显式解析注册表+键，并在**首次依赖访问时抛错**，永不默认。
 
 配套一个**类型表分裂**：
-- `SessionProjectionStateMap`（新）—— 宿主 fold 状态
+- `SessionProjectionStateMap`（当时新增，后来已删）—— 宿主 fold 状态
 - `SessionProjectionMap`（沿用旧名与语义）—— **唯一**客户端可见的全值表
 
 于是：每个 `ProjectionDefinition` 必须提供 `stateSchema`（缓存行必须先校验才能给 fold 播种）；客户端可见的单元额外提供 `wire.viewSchema` + `wire.view`，宿主专属单元**整个省掉 `wire`**；`snapshot()` 只枚举有 `wire` 的定义——**宿主专属状态即使漏标受众也不可能漏进 API 载荷**（结构性保证优于纪律性保证）。`persist` 退出开关被移除：每个单元的状态都做检查点。
 
-**投影缓存改为每会话一个文件**（域规格版本 3 → 4，`layout: 'per-record'`）。原来是一个全局 `session_projcache.json` 持有 sessions 表，于是每次节流检查点都要**重写所有会话的行**（写放大随会话数增长），一个文件损坏就废掉整个缓存。现在一个会话一份版本化文档，**爆炸半径是一条记录**（损坏或版本过期读作"无此记录"）。另一个大改进：读写共享同一份一致状态——`cachedSnapshot(meta)` 是**同步零 I/O** 的内存表查找，写入排在域的单写链上（先持久后内存），rc.8 那个"落后于节流写入的直读磁盘"路径消失了。
+**投影缓存改为每会话一个文件**（当时域规格版本 3 → 4，0.4.0 已是 7，`layout: 'per-record'`）。原来是一个全局 `session_projcache.json` 持有 sessions 表，于是每次节流检查点都要**重写所有会话的行**（写放大随会话数增长），一个文件损坏就废掉整个缓存。现在一个会话一份版本化文档，**爆炸半径是一条记录**（损坏或版本过期读作"无此记录"）。另一个大改进：读写共享同一份一致状态——`cachedSnapshot(meta)`（0.4.0 改名 `getProjectionsFromCache`）是**同步零 I/O** 的内存表查找，写入排在域的单写链上（先持久后内存），rc.8 那个"落后于节流写入的直读磁盘"路径消失了。
 
 ### 新增：会话日志增量上传（默认关闭）
 
@@ -210,7 +213,7 @@ rc.8 时宿主 reader 可以容忍 `sessionProjections` 注册表或某个键缺
 ## 与上层的关系
 
 - **UI/SDK 消费 `session/event`**（可回放的事实流），**live 协调走 `agent/*`**（inbox/status/pre-step/request/turn-stopping）——两个域职责分明。
-- 子代理（subagent）、goal 续跑、Ralph 循环都不改这个循环——它们要么造新 agent，要么通过 `followup()`/事件监听在外面"包"一层。**"新行为 = 挂插件，永不改循环"** 是整个仓库的第一架构纪律。
+- 子代理（subagent）、goal 续跑都不改这个循环——它们要么造新 agent，要么通过 `followup()`/事件监听在外面"包"一层。**"新行为 = 挂插件，永不改循环"** 是整个仓库的第一架构纪律。
 
 
 ## 📌 0.2.0 增量（0.1.2-alpha.2 → 0.2.0-rc.2，`0a53fb5` → `639ed01`）
@@ -227,7 +230,7 @@ rc.8 时宿主 reader 可以容忍 `sessionProjections` 注册表或某个键缺
 | 落盘 `session.jsonl.zstd` | **`session.v4.jsonl.zstd`**；无 `.vN` 后缀专指 generation 0 | `session-format/src/filename.ts:14-18` |
 | 存储行是**打包 chunk rows**，字段 `seq0`/`time0` | **顶层打包行不存在了**；`seq0` 只活在冻结的 v0 解码器里 | `session-format-v1-to-v2/src/codec.ts:21-22` |
 | 成员数组 `texts`/`args`、间隔数组 `dt` 在行上 | **字段名保留**，搬进 `assistant/message.data.stream[]` | `packages/llm/llm/src/assistant-stream.ts:20-47` |
-| 有 jsonl 和 sqlite 两种持久化 | **只有 JSONL 一种 first-party 实现**，sqlite 包已删且**无自动迁移** | `simplification/2026-08-30-jsonl-only-session-persistence` |
+| 有 jsonl 和 sqlite 两种持久化 | 当时**只剩 JSONL**；0.2.3 起 SQLite 又作为可选后端回归，默认仍是 JSONL | `simplification/2026-08-30-jsonl-only-session-persistence` |
 | 会话投影缓存独立于格式版本 | cache 行现在把 fold **绑定到会话头的格式版本** | 架构 Note |
 
 ### 当前物理行形态
@@ -240,7 +243,7 @@ const EVENT_OPTIONAL = ['ignorable', 'sourceEventSeqs', 'surfaceOp'] as const
 
 这个 codec 被 v2→v3 再导出、v3→v4 导入，**就是今天的编码器**。
 
-### 事件词表：51 → 59
+### 事件词表：51 → 59（0.4.0 时是 66）
 
 **新增 11 个**：`assistant/attempt`、`deliverables/presented`、`developer/message`、
 `feedback/message-delete`、`feedback/message-put`、`image/offload`、`subagent/catalog`、
@@ -259,3 +262,59 @@ const EVENT_OPTIONAL = ['ignorable', 'sourceEventSeqs', 'surfaceOp'] as const
 
 两处讲究：**锚定 `turn/start` 而非提示词 `user/message`**（它的 seq 就是跳转的载入目标）；
 提示词**只**从带人类 `user` 来源的消息填充，**注入的上下文与工具结果绝不进入导航**。
+
+## 📌 0.4.0 增量（0.2.3-alpha.2 → 0.4.0-alpha.1，`4b399c3` → `e018ed8`）
+
+turn / step 的状态机、"模型可见 ⟺ 已落日志"、表面机制都**没有变**。变的是循环对外的一个扩展点，以及会话由谁持有。
+
+### 一、`agent/request-error` 改名 `agent/request-finish`，而且每次都触发
+
+以前只有请求**失败**才派发，插件在这里决定要不要重试。现在每次模型请求结束都派发，**成功也算**。
+
+```ts
+ctx.on('agent/request-finish', async (event, next) => {
+  if (event.reason.kind !== 'error' && event.reason.kind !== 'aborted') return next()
+  // 到这里才是以前 request-error 的语义
+  return next()
+})
+```
+
+（上面是示意写法，字段以 `packages/core/agent/src/runtime-types.ts` 的类型为准。）
+
+⚠️ 两个坑：
+
+1. **旧监听器不会报错，只是再也不被调用。** 自定义重试策略会悄悄失效。
+2. 改名后忘了判断 `reason.kind`、无条件返回重试，会把**成功的请求无限重发**，每次都计费。
+
+为什么要连成功也通知？回复被截断（`max-tokens`）在协议上属于"成功"，但压缩插件需要在这时介入。
+官方考虑过新旧两个事件并存，否决理由是：动作完全一样，载荷只差一个字段，插件却要注册两遍。
+
+顺序也变了：成功的 `assistant/message` 在这个事件**返回之后**才落日志；
+如果监听器要求重试，这次的内容会落成 `assistant/attempt`。
+
+### 二、会话数据独立成一层
+
+`sessions.fork()`、`Session.create()` 这些方法没了，日志和写句柄搬进新服务 `ctx.sessionData`。
+完整的拆解见 [12 篇](12-会话格式版本化与持久化治理.md) 的 0.4.0 增量，这里只记对照：
+
+| 本篇前面写的 | 现在 |
+|---|---|
+| `sessions.fork(source, boundary?)` | `session.readonlyView().fork(childId, { at })`，`at` 必填 |
+| `cachedSnapshot(meta)` | `ctx.sessionProjections.getProjectionsFromCache(header, keys?)`，仍是同步、零读盘 |
+| 折叠由投影注册表做 | 归 `ctx.sessionData`，插件注册的入口不变 |
+
+### 三、阻塞式提问有了期限
+
+电脑操作审批这类**会卡住整轮**的问题，现在有独立的倒计时，由 Host 判断是否到期。
+到期后迟到的回答一律拒绝，超时也不算"用户拒绝"。用户可以在界面上取消倒计时，对所有标签页生效。
+
+让浏览器来计时的方案被否决了：标签页休眠，请求就永远不会结束。
+
+### 四、压缩的默认形态变了
+
+以前压缩后，最近几条消息**原样留在**摘要后面。现在默认把全部历史换成一份摘要，
+最近的消息以**引文**形式写进摘要末尾的 `<recent-messages>` 里，长参数和长结果会截掉中段。
+
+- 想要旧行为：`compaction-basic` 设 `retainTail: true`
+- `compactionRetries` 这个配置项被删，**留着会让插件加载失败**
+- 生成摘要前会先估算放不放得下，放不下就先裁工具结果、再丢最旧的消息

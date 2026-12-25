@@ -52,11 +52,11 @@ this.mixin('events', ['on', 'once', 'parallel', 'emit', 'serial', 'bail', 'water
 
 ### 5. 事件派发四模式
 
-全部实现在 `vendor/cordis/src/events.ts`。`dispatch()` 统一前端：剥出可选 `thisArg`（scope 过滤靠它）、按 `[Context.filter]` 过滤监听器、绑定后返回回调数组。
+全部实现在 `vendor/cordis/src/events.ts`。`_resolve()` 统一前端：剥出可选 `thisArg`（scope 过滤靠它）、按 `[Context.filter]` 过滤监听器，返回这一刻的监听器快照。快照里已经被注销的监听器，轮到时会跳过（0.4.0 起）。
 
 | 模式 | 实现 | 语义 |
 |---|---|---|
-| `emit` | 同步逐个调用，不 await，不取返回值 | 纯广播 |
+| `emit` | 同步逐个调用，不 await，不取返回值；个别监听器抛错不影响其余的，最后汇总成 `AggregateError` 抛出（0.4.0 起） | 纯广播 |
 | `parallel` | `Promise.allSettled` + 聚合重抛 | 并发扇出 |
 | `serial` | 顺序 await，遇非空返回值即"保释"返回 | 按序决策 |
 | `waterfall` | 见下 | 环绕中间件 |
@@ -65,19 +65,27 @@ waterfall 的链式实现非常紧凑，值得一读：
 
 ```ts
 // vendor/cordis/src/events.ts
-waterfall(...args: any[]) {
-  const cbs = this.dispatch('waterfall', args)
+waterfall(...args: any[]) {           // :299，中文注释是我加的
+  const [thisArg, hooks] = this._resolve('waterfall', args)
   const inner = args.pop()          // 调用方传入的"默认行为"是最内层
-  const next = () => {
-    const cb = cbs.shift() ?? inner // 监听器从最外层开始消费
-    return cb(...args)              // args 尾部始终是 next
+  let index = 0
+  const dispatch = () => {
+    while (hooks[index]?.removed) index++   // 中途被注销的跳过
+    const hook = hooks[index++]             // 从最外层开始消费
+    if (!hook) return inner()
+    let called = false
+    const next = () => {
+      if (called) throw new Error('next() called multiple times')
+      called = true
+      return dispatch()
+    }
+    return Reflect.apply(hook.callback, thisArg, [...args, next])
   }
-  args.push(next)
-  return next()
+  return dispatch()
 }
 ```
 
-**共享一个 args 数组 + 尾部 next**：监听器调 `next()` 委托下游，不调则短路（连默认行为一起被否决）。这就是 dsh 全部策略点（`agent/pre-step`、`tools/pre-execute`、`llm/stream`…）的底层机制，也解释了仓库铁律"**waterfall 监听器必须调 next() 才能委托**"。
+**每个监听器拿到自己的 `next`，且只能调一次**：监听器调 `next()` 委托下游，不调则短路（连默认行为一起被否决）。这就是 dsh 全部策略点（`agent/pre-step`、`tools/pre-execute`、`llm/stream`…）的底层机制，也解释了仓库铁律"**waterfall 监听器必须调 next() 才能委托**"。
 
 ## Loader：cordis.yml 如何变成插件树
 
@@ -124,7 +132,7 @@ export const Config: z<Config> = z.object({
 
 ## 📌 0.2.0 增量（0.1.2-alpha.2 → 0.2.0-rc.2，`0a53fb5` → `639ed01`）
 
-**结论先行：本篇不需要重写。** 内核五个核心文件在整个区间**字节级未变**——
+**结论先行（只对这个区间成立，0.4.0 已改，见文末）：本篇不需要重写。** 内核五个核心文件在整个区间**字节级未变**——
 `context.ts` / `service.ts` / `registry.ts` / `reflect.ts` / `utils.ts` 的 blob hash 完全一致。
 Context 代理、Service 基类与定义方式、Registry/Inject、`ctx.effect()` 的宿主 Fiber 逻辑全部零改动。
 官方自己的 `docs/cordis-primer.md` 在这个区间也是**零 diff**。
@@ -191,3 +199,116 @@ schema 可以返回 `Volatile<T>`；Loader 对**只涉及 volatile 字段的配�
 旧版 disposer 里读的是**当时最新的** `_snExporter`，注册第二个 exporter 后再 dispose 第一个**会删错人**。
 
 **规则：`ctx.effect` 的 disposer 必须闭包捕获自己的 handle，不能读共享的可变状态。**
+
+## 📌 0.4.0 增量（0.2.3-alpha.2 → 0.4.0-alpha.1，`4b399c3` → `e018ed8`）
+
+**内核这次真的改了。** 前几轮我们反复写"内核核心文件字节级未变"，到这一轮为止。
+`context.ts` / `events.ts` / `reflect.ts` / `registry.ts` / `service.ts` / `utils.ts` 六个文件都有改动，
+其中 `events.ts` 是重写级的。上面第 5 节的派发表和 `waterfall()` 源码已按新版改过。
+
+但 vendored 的 Cordis **没有整体升版**：版本仍标 `4.0.0-rc.12`，dsh 是把上游后来合并的几个 PR 单独摘进来。
+每一次摘取都在 [`vendor/README.md`](../deepseek-harness/vendor/README.md) 里有编号：
+`U` 开头是从上游导入的改动，`P` 开头是 dsh 自己的补丁。
+
+⚠️ **分清两个"0.4.0-alpha.1"。** 我们分析的提交 `e018ed8` 比发布提交晚一天、273 个 commit，根版本号没变。
+下面第一、二、五节在发布版里已经有；**第三、四节（冒号键名、监听选项只认对象）是发布之后才合入的**。
+
+### 一、`emit()` 不再让一个坏监听器拖垮后面的
+
+```ts
+// vendor/cordis/src/events.ts:242-258
+  emit(...args: any[]) {
+    const [thisArg, hooks, name] = this._resolve('emit', args)
+    const errors: any[] = []
+    for (const hook of hooks) {
+      if (hook.removed) continue
+      try {
+        const result = Reflect.apply(hook.callback, thisArg, args)
+        if (isObject(result)) {
+          Promise.resolve(result).catch((error) => hook.ctx.logger.error(error))
+        }
+      } catch (error) {
+        errors.push(error)
+      }
+    }
+    aggregate(name, errors)
+  }
+```
+
+| 情况 | 以前 | 现在 |
+|---|---|---|
+| 第一个监听器同步抛错 | 错误立刻逃逸，**后面的监听器都不执行** | 全部执行完，最后抛一个 `AggregateError`，`.errors` 按顺序装着每个错误 |
+| 监听器返回的 promise 被拒绝 | 没人接，变成进程级 `unhandledRejection` | 记到**那个监听器自己的** logger，`emit()` 不抛 |
+
+**对插件作者**：如果你写过 `try { ctx.emit(...) } catch (e) { if (e instanceof MyError) … }`，
+这段现在永远匹配不到，要改成读 `error.errors`。
+想要"第一个失败就停"，得自己按顺序调用，`emit()` 不再提供这个副作用。
+
+### 二、派发途中被注销的监听器，不会再被调用
+
+以前每次派发先拍一份回调快照，中途注销只对**下一次**派发生效——
+于是 A 监听器里 dispose 了 B，B 这一轮还是会跑，而它依赖的资源可能已经没了。
+
+现在快照里存的是 hook 对象，注销时打上 `removed` 标记，轮到它时跳过。五种派发模式全部遵守。
+派发途中**新增**的监听器仍然等下一次。
+
+这是个很干净的修法：快照保证"遍历过程中数组不变"，标记保证"已经注销的不再执行"，
+两个需求分开满足，不用在遍历时改数组。
+
+### 三、关联服务的键名从 `.` 换成 `:`
+
+| 以前 | 现在 | 属性访问（不变） |
+|---|---|---|
+| `inject: ['remote.session']` | `inject: ['remote:session']` | `ctx.remote.session` |
+| `connection.authentication` | `connection:authentication` | `ctx.connection.authentication` |
+| `uiSession.sessionStatus` | `uiSession:sessionStatus` | `ctx.uiSession.sessionStatus` |
+
+原来同一个 `.` 有两个意思：JS 的属性访问，和"这是某服务下面的子服务"。换成 `:` 以后键名和访问路径不会再混。
+
+旧写法暂时还能用——补丁 **P19** 在内核里做了规范化：
+
+```ts
+// vendor/cordis/src/utils.ts:310-312
+export function normalizeServiceName(name: string): string {
+  return name.includes('.') ? name.replaceAll('.', ':') : name
+}
+```
+
+⚠️ 这层兼容**没有任何运行时告警**，而且官方写明会在后续破坏性窗口移除。
+也就是说你的插件会一直好好的，直到某次升级突然失效。
+
+**但先别急着改。** 已发布的 `0.4.0-alpha.1` 还不认识冒号，写成 `remote:session` 会一直等一个不存在的服务。
+点号写法两边都能跑，所以正确的时机是：等你支持的最低版本高于 `0.4.0-alpha.1` 时再统一换。
+
+### 四、`ctx.on()` 的第三个参数只认对象
+
+```diff
+- ctx.on('session/event', listener, true)
++ ctx.on('session/event', listener, { prepend: true })
+```
+
+布尔简写被删了，而且**运行时不报错**：传 `true` 的监听器会按普通顺序注册，不再插到最前面。
+对象写法新旧版本都支持，**这一条可以现在就改**。
+TypeScript 项目编译会拦下来，纯 JS 插件只会表现为"顺序不对"，很难查。
+
+### 五、访问出错时才生成堆栈
+
+以前每次 `ctx.foo` 都先 `new Error()` 备着，万一访问失败好带上调用栈。
+捕获堆栈很贵，而绝大多数访问都成功。现在先造一个**没有堆栈的占位对象**，真失败了才换成原生 `Error`：
+
+```ts
+// vendor/cordis/src/reflect.ts（节选）
+// An access creates this placeholder before its outcome is known, since capturing a stack is costly.
+function createAccessError(message: string): Error {
+  const error = Object.create(Error.prototype)
+  error.message = message
+  return error
+}
+```
+
+**可以抄的地方**：诊断信息的成本应该由失败的那次付，不该由每一次成功的调用付。
+
+> 参考：升级指南 [`cordis-emit-error-isolation`](../deepseek-harness/docs/upgrade-guide/v0.2.3-alpha.3/cordis-emit-error-isolation/guide.zh.md)、
+> [`cordis-listener-removal-snapshot`](../deepseek-harness/docs/upgrade-guide/v0.2.3-alpha.3/cordis-listener-removal-snapshot/guide.zh.md)、
+> [`cordis-associate-colon`](../deepseek-harness/docs/upgrade-guide/v0.4.0-alpha.1/cordis-associate-colon/guide.zh.md)、
+> [`cordis-event-options`](../deepseek-harness/docs/upgrade-guide/v0.4.0-alpha.1/cordis-event-options/guide.zh.md)。

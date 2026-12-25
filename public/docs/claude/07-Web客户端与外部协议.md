@@ -63,7 +63,7 @@ remotes（显式选择哪些 Remote 暴露）
 
 ## 📌 rc.8 增量（rc.5 → rc.8）：客户端壳层大重构
 
-这是本次版本差异里改动最大的区域。`web-react` 和 `schema-form` 两个包被**删除**，客户端重排成五层（[官方 Note](../deepseek-harness/.agents/notes/implemented/architecture/2026-08-15-client-shells-and-dynamic-packages.zh.md)）：
+这是本次版本差异里改动最大的区域。`web-react` 和 `schema-form` 两个包被**删除**，客户端重排成五层（[官方 Note](../deepseek-harness/.agents/notes/archived/architecture/2026-08-15-client-shells-and-dynamic-packages.zh.md)）：
 
 | 层 | 成员 | 形态 |
 |---|---|---|
@@ -100,7 +100,7 @@ const mounted = ctx.inject(['uiRenderer'], (scope) => {
 
 ### 一、从"一个大网关"到"业务自持 + 传输自持"
 
-rc.8 的 apiProxy 同时持有**传输**和**业务语义**，于是每个简单端点要写五遍（业务服务 → apiProxy 接口 → Zod schema → 路由表 → 客户端 stub → 调用方）。0.1.2 沿两条正交轴拆开（[官方 Note](../deepseek-harness/.agents/notes/implemented/architecture/2026-08-10-unary-apiproxy-remote-migration.zh.md)）：
+rc.8 的 apiProxy 同时持有**传输**和**业务语义**，于是每个简单端点要写五遍（业务服务 → apiProxy 接口 → Zod schema → 路由表 → 客户端 stub → 调用方）。0.1.2 沿两条正交轴拆开（[官方 Note](../deepseek-harness/.agents/notes/archived/architecture/2026-08-10-unary-apiproxy-remote-migration.zh.md)）：
 
 - **传输轴（保留但收窄）**：`ctx.typertGateway`（宿主）+ `ctx.remote`（客户端）仍在 `packages/api/gateway`，但**卸掉了全部领域知识**，只管认证、传输信封、精确 Fetch 路由、generation 状态。
 - **业务轴（新增）**：五个 controller 服务，每个把一个 Cordis 服务键绑到一个 wire 命名空间：
@@ -144,7 +144,7 @@ follow(request: SessionFollowRequest, signal: AbortSignal): AsyncIterable<Sessio
 
 ### 三、打包历史：把 41 万事件压成 696 条记录
 
-`assistant/chunk` 的 token 级粒度让长会话的首屏成为浏览器杀手。0.1.2 让历史页与 follow 开局快照携带 `records: SessionHistoryRecord[]` 判别联合（[官方 Note](../deepseek-harness/.agents/notes/implemented/architecture/2026-08-15-packed-session-history-transport.zh.md)）：`{ type: 'event' }` 或 `{ type: 'chunks', event: ChunkRowEvent }`（连续同块的 delta 打成一行，复用 03 篇讲的 SQLite 打包同一套无损 codec）。
+`assistant/chunk` 的 token 级粒度让长会话的首屏成为浏览器杀手。0.1.2 让历史页与 follow 开局快照携带 `records: SessionHistoryRecord[]` 判别联合（[官方 Note](../deepseek-harness/.agents/notes/archived/architecture/2026-08-15-packed-session-history-transport.zh.md)）：`{ type: 'event' }` 或 `{ type: 'chunks', event: ChunkRowEvent }`（连续同块的 delta 打成一行，复用 03 篇讲的 SQLite 打包同一套无损 codec）。
 
 实测（一份生产规模样本）：尾页 **416,756 个逻辑事件 → 696 条顶层记录**（116 个打包行），未压缩 JSON 小 90.8%，Brotli 后小 73.2%；客户端"解析+校验+保留+双 Definition 折叠" **4682ms → 276ms**，采样 V8 堆峰值 612MB → 199MB。
 
@@ -334,3 +334,49 @@ export function apply(ctx: Context): void {
 两者都只记录**指针（路径）和元数据**，从不复制/托管文件字节。
 `workspace-changes` 的 summary **不进会话日志**，只活在 Host 内存里——
 所以 Host 重启后重开会话，早先 turn 的 changed-files 卡片就没了。
+
+## 📌 0.4.0 增量（0.2.3-alpha.2 → 0.4.0-alpha.1，`4b399c3` → `e018ed8`）
+
+传输层和 Chat 三段渲染没有变。React 换到 19、插件要改什么，见 [06](06-插件开发实战指南.md) 和 [15](15-插件生命周期与可观测性.md)。这里讲客户端自己的几处新东西。
+
+### 会话岛：把"有东西在跑"变成"什么在跑"
+
+标题栏的会话面板开关以前只能画一个小圆点，读者必须点开才知道是哪个在忙。现在插件注册一项**活动**，
+面板收起时，开关上直接显示图标、标题和数量：
+
+- 旧接口：往 `conversation.session.panel.indicator` 插槽里画点（**已删除**，注入它的插件会静默失效）
+- 新接口：`ctx.sessionPanelActivities.register(...)`，提供 id、标题，以及返回当前活动列表的 `observe(sessionId)`
+
+中间版本还叫过 `ctx.sessionActivities.registerSource`，0.2.3-alpha.4 之后改成现在的名字。
+
+> **可以抄的地方**：让插件交出**数据**，由面板统一去画，而不是给每个插件一个小画布。
+> 画布给出去了，就再也做不了"总共几个在跑"这种汇总。
+
+### 侧边对话：`/side`
+
+可选实验插件。主对话跑到一半，想问个不相干的问题又不想污染上下文，输入 `/side`，
+在右侧栏开一个从当前位置分出来的子对话。它有两条克制的规则：
+
+- **不能嵌套**：侧边对话里不能再开侧边对话。这样"某个对话有哪些侧边对话"永远只查一层，不用遍历整棵树。
+- 会话头记 `origin: 'side'`。⚠️ 旧版 dsh 不认识这个值，会拒绝打开这类会话（见 [12](12-会话格式版本化与持久化治理.md)）。
+
+### 样式隔离（实验开关）
+
+可以在某个插件的配置行上写 `__unstable_enable_client_isolation: style`，让它的 CSS 只作用在自己渲染的内容上。
+难点在于"自己的内容"怎么算：A 用了 B 的树组件，往里塞了一个按钮，这个按钮归 A 还是归 B？
+
+答案是**谁提供内容归谁**，不看它最后出现在谁的 DOM 里。为此每个插槽、每份转交的 `children`、
+每个组件工厂都多了一层带标记的 `display: contents` 元素，样式用原生 `@scope` 规则圈住。
+06 篇里提到的"多了一层元素，`>` 选择器会断"，根子就在这里。
+
+### 其他
+
+| 变化 | 说明 |
+|---|---|
+| 代码预览统一用只读 CodeMirror | 带行号和文件内查找，旧的代码块视图与开关一起移除 ⏭ |
+| 桌面版更新渠道分成正式 / 开发 / 每日 | 每日构建要主动解锁；以前误落在每日渠道的用户会被挪回正式版 |
+| 新的 `chat` 预设 | 用 DeepSeek 聊天应用的一句话系统提示词，只带联网搜索和网页读取 |
+| 停止按钮不再吞消息 | 第二条消息触发压缩时点停止，那条消息以前会消失，现在会退回队列 |
+| `run_code` 里没 await 的 Promise 出错 | 以前会杀掉整个 PTC 进程、丢光保留的变量，现在只报告错误 |
+
+（⏭ 表示在 `0.4.0-alpha.1` 发布之后才合入主线。）

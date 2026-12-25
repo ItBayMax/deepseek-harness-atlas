@@ -4,10 +4,19 @@
 
 Schedule 独立于 Session 的激活状态存储宿主任务。同一管理 API 按 id 操作任务，同一求值器处理七种权威时间类型：`after`、`at`、`every`、`daily`、`weekly`、`cron` 和 `rrule`。目标可以复用已有 Session、创建一个 Session 后复用，或每次投递创建 Session。[包 README](../../packages/schedule/schedule/README.zh.md) 负责组合与提醒格式；完整值类型和请求类型以 [`types.ts`](../../packages/schedule/schedule/src/types.ts) 为准。
 
+<a id="source-instances"></a>
+## Source 实例
+
+Source 是拥有观测和条件状态、接收提交回调的普通 class。多个独立实例通过 `ctx.schedule.submit(id, candidate): Promise<void>` 提交最终的 `AutomationCandidate` 值，无需共同基类、Source 间输入、连接或注册协议。中间观测仅存在于进程内，不是模型输入。
+
+Schedule 在修改 FIFO 内检查准入，确认 Session 收件箱 flush 及持久化任务回执，而不是模型执行完成。它保留已存时间规则和状态。已接受提交在停止时排空；捕获的回调不会重新绑定到替代服务。生产者使用既有 Cordis effect 停止观测并排空调用。[Schedule 包](../../packages/schedule/schedule/README.zh.md#source-delivery)拥有示例、错误、准入限制与消息格式。
+
+内部 `TimeSource` 将实际墙钟毫秒值传给唯一的异步回调，该回调等待串行化的到期扫描。它拥有分段定时器和合并请求；runtime 策略拥有截止时间、重复求值、批量投递、最小间隔与持久化。根入口不导出它。
+
 <a id="durable-tasks"></a>
 ## 持久任务
 
-插件 README 拥有当前 [v2 任务 schema、v1 默认值与持久 JSON 示例](../../packages/schedule/schedule/README.zh.md#storage-format)。领域保留名称、路由和整单元布局。七种时间类型均保持权威性；规范化保留已提交发生时点，不将 Cron 转为 RRULE。
+插件 README 拥有当前 [v3 任务 schema、更早版本的默认值与持久 JSON 示例](../../packages/schedule/schedule/README.zh.md#storage-format)。领域保留名称、路由和整单元布局。七种时间类型均保持权威性；规范化保留已提交发生时点，不将 Cron 转为 RRULE。
 
 损坏的存储、无效行、与任务身份不一致的键及不支持的版本在任务激活前拒绝。打开失败不改变介质。文件不存在时从空域开始。目标 Session 缺失的任务仍在管理界面中可见；读取任务从不激活其 Session。
 
@@ -81,7 +90,7 @@ RRULE 接受有界的 RFC 5545 子集，以共享的 [`rrule.ts` 解析器](../.
 | `new_once` | 首次投递前预留 Session id，需要时创建该 Session，然后保存为 `session` 并复用。重试和重启保留该预留标识。 |
 | `new` | 每次投递创建 Session。创建前持久化 `pendingDelivery.targetSessionId`，使失败尝试重用同一 Session。 |
 
-创建时省略目标则默认 `new_once`。新增或替换 `new`、`new_once` 目标需要嵌入环境提供 Session 创建能力。SDK 组合缺少该能力时，在保存前以 `invalid_rule` 拒绝这些请求；已有 `session` 目标仍可使用。创建值 `cwd` 和 `agentPreset` 可省略，使用 Host 默认值。创建的 Session 会加入其目录已注册的 Workspace（如有），且尚无标题时使用任务标题；`new` 另加该规则时区中的创建分钟。加入或重命名失败会记录日志，但不阻断投递。
+创建时省略目标则默认 `new_once`。新增或替换 `new`、`new_once` 目标需要嵌入环境提供 Session 创建能力。SDK 组合缺少该能力时，在保存前以 `invalid_rule` 拒绝这些请求；已有 `session` 目标仍可使用。创建值都可省略，使用 Host 默认值：`agentPreset`，以及至多其一的 `workspaceId` 和 `cwd`。用 `workspaceId` 指定 Workspace 的目标，在该 Workspace 环境的主目录里创建 Session，Session 属于该 Workspace；启用任务时，没有 Workspace 使用该 id 会以 `invalid_rule` 拒绝；Workspace 被删除之后，投递以 `workspace/not-found` 失败，不创建 Session，任务保持到期。Session 已创建但 Workspace 无法把它记到名下时，投递同样失败，错误为 `session/workspace-attach-failed`：Session 保留预留的身份，之后的投递先把它挂上再发送。`cwd` 是不属于任何 Workspace 的 Session 的目录，不会用它查找 Workspace。创建的 Session 在尚无标题时使用任务标题；`new` 另加该规则时区中的创建分钟。重命名失败会记录日志，但不阻断投递。
 
 <a id="task-management"></a>
 ## 任务管理
@@ -115,7 +124,7 @@ Remote 路由提供 `create`、`list`、`catalog`、`view`、`history`、`edit`�
 <a id="saved-delivery-records"></a>
 ## 已保存投递记录
 
-回执记录 `scheduledAt`、`deliveredAt`、`messageId` 和 `targetSessionId`；它确认持久 Session 收件箱写入，而非模型完成。已保存记录还可含不可变的已发送 `prompt`。旧回执缺少目标 id 时，在任何重新指定目标的编辑之前使用已解析的可复用目标，因此后续目标不会重写其历史。 回执既没有显式目的地也没有已知复用目标时，拒绝解码；新默认预留不能证明历史目的地。
+回执记录 `scheduledAt`、`deliveredAt`、`messageId` 和 `targetSessionId`；它确认持久 Session 收件箱写入，而非模型完成。定时投递的回执 `scheduledAt` 是所投递发生时点的目标时间。手动与 source 投递的该字段是在目标解析后、入队前采样的时间，而非任务已存发生时点。`deliveredAt` 在 Session 持久化确认后采样。已保存记录还可在 `prompt` 字段携带任务已存指令快照；该值是投递时的 `task.record.prompt`，不是完整已发送消息，且不包含投递时追加的 framing 与 source 数据。旧回执缺少目标 id 时，在任何重新指定目标的编辑之前使用已解析的可复用目标，因此后续目标不会重写其历史。 回执既没有显式目的地也没有已知复用目标时，拒绝解码；新默认预留不能证明历史目的地。
 
 新任务从已知的空历史开始。旧行没有 `deliveryHistory` 时，暴露其最新回执（如有），并设置 `earlierRecordsUnavailable: true`；不会编造丢失的历史或指令快照。省略的 `earlierRecordsPruned` 读为 false。消息 id 重复，或最新保存记录与 `lastDelivery` 不一致，均拒绝解码。
 
@@ -126,7 +135,7 @@ Remote 路由提供 `create`、`list`、`catalog`、`view`、`history`、`edit`�
 
 一个 Host 定时器驱动活动任务。运行时与管理写入共用一个 FIFO。已有和预留 Session 通过 `schedule/resolve-agent` 解析，由嵌入环境拥有激活，已注入的 Web 控制器作为后备。复用 Session 的任务占用执行槽，直到目标 Agent 空闲；期间发生的时点会合并。`new` 目标允许多个执行并行。到期且投向相同已有 Session 的重复记录共享一条消息；`after` 和 `at` 单独投递。
 
-定时与手动投递均遵守单任务 60 秒最小间隔。`newSessionIntervalSeconds` 可为 `new` 目标提高间隔，最多一周。已存后继时点保持间隔时，下界从上次发生时点计算；否则从上次确认计算，因此投递延迟不会移动规则锚点。读取仅在适用时暴露 `executionActive` 和 `deliveryFloorEndsAt`。
+定时、手动与 source 投递共用单任务 60 秒最小间隔。`newSessionIntervalSeconds` 可为 `new` 目标提高间隔，最多一周。任务已存发生时点保持间隔时，下界从最新回执的 `scheduledAt` 计算；否则从上次确认计算，因此投递延迟不会改变重复计划。手动或 source 投递可以延迟下一次定时投递，但不改变其已存发生时点。读取仅在适用时暴露 `executionActive` 和 `deliveryFloorEndsAt`。
 
 Session 收件箱持久化先于任务回执写入，因此两份存储之间崩溃可能重复投递。Host 必须运行。指向某 Session 的活动任务会参与其归档准入；归档停止操作会删除这些活动任务。
 
@@ -154,6 +163,17 @@ Shared management service; reads and management writes never activate a Session,
 `sessionPersistence` supplies header-only target validation and the `session/flush` listener that acknowledges durable inbox delivery through `ctx.sessions.flush()`.
 
 ```ts cordis-catalog
+/**
+ * Deliver an observation to an existing task without consuming its scheduled occurrence.
+ * @param id - Task to deliver to.
+ * @param candidate - Observed text to send alongside the stored instruction; its JSON string must fit in 10 MiB of UTF-8.
+ * @returns Resolves when the Session inbox and task receipt are both persisted, not when the model responds.
+ * @throws SOURCE_INPUT_TOO_LARGE before delivery if the encoded text exceeds the limit.
+ * Submission also rejects if the caller is disposed, the runtime or task is unavailable, or delivery fails.
+ * A receipt write can fail after the inbox is persisted; submission does not retry.
+ */
+async submit(id: ScheduleId, candidate: AutomationCandidate): Promise<void>
+
 /** Read effective delivery limits without loading or activating a task.
  * @returns The configured minimum spacing between deliveries that each create a Session, in seconds.
  */

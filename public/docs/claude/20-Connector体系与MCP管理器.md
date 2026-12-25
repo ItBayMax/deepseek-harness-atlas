@@ -239,3 +239,27 @@ export const WECOM_SKILLS: UpstreamSkillSet = {
 | Notion | Desktop 每次启动监听 OS 分配端口，重启后再授权会**注册一个新的 OAuth 客户端**并保留旧注册 |
 | Notion | 一次授权供整个 Host 使用，**无账号/工作区选择器** |
 | 全部 | **没有任何速率/配额处理**——我在 `packages/connector/**` 和 mcp 包里全量 grep `429` / `rate limit` / `quota` / `Retry-After`，**零命中**。只有时间与体积预算（命令超时默认 30s、等用户固定 10 分钟、stdout 上限 1 MiB） |
+
+## 📌 0.4.0 增量（0.2.3-alpha.2 → 0.4.0-alpha.1，`4b399c3` → `e018ed8`）
+
+`packages/connector/` 仍是 9 个包，两种形态、凭据分层、风险清单都没有变。新东西在入口上。
+
+### 插件页有了"连接器"分组
+
+新增可选 bundle `@deepseek-ai/dsh-client-ui-connectors`（默认关，在"实验性插件"里开）。
+开启后，插件页把两类东西放进同一个分组：
+
+- **官方连接器**：7 个，名单在 `packages/util/official-bundles/src/bundles.ts` 的 `CONNECTOR_BUNDLES`——
+  飞书、企微、钉钉、腾讯会议、Notion、腾讯文档、Linear。它们随 dsh 版本一起发布，
+  但**安装包里不带**，点"安装"才下载。
+- **自定义 MCP 服务器**：增删改、测试连接、从其他编程工具导入、OAuth 登录。
+
+关掉这个 bundle 只是收起界面，已经配置的 MCP 服务器照常运行。
+
+### 值得记的一条：本地命令要先确认
+
+自定义 MCP 可以是一条本地命令。README 写得很直白：它**以用户权限运行，不经过沙箱**。
+所以保存、打开开关、从别处导入，这三个会让命令真的跑起来的时刻，界面都会先问一次。
+
+> 对照本篇前面的风险清单：连接器和 MCP 这一层始终没有沙箱，上游的办法是在启动前让用户看见要跑什么。
+> 这属于"告知并确认"，不等于隔离。
